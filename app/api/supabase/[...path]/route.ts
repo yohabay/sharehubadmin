@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSupabaseAdmin } from '@/lib/supabaseAdmin'
+import { requireAdmin } from '@/lib/adminGuard'
 
 // Force dynamic so Next never tries to statically optimize this handler.
 export const dynamic = 'force-dynamic'
@@ -37,49 +37,8 @@ async function handler(req: NextRequest, { params }: { params: { path: string[] 
   }
 
   // --- Auth: require a valid, logged-in Supabase user via the admin_token cookie ---
-  const token = req.cookies.get('admin_token')?.value
-  if (!token) {
-    return NextResponse.json(
-      { message: 'Unauthorized: no admin_token cookie — sign in again' },
-      { status: 401 }
-    )
-  }
-
-  let userEmail = ''
-  try {
-    const admin = getSupabaseAdmin()
-    const { data, error } = await admin.auth.getUser(token)
-    if (error || !data.user) {
-      // Almost always an expired access token (they last ~1h) or a token signed
-      // with a rotated JWT secret — never a service-role key problem, which
-      // would surface as a 401 from the PostgREST call below instead.
-      return NextResponse.json(
-        {
-          message: `Unauthorized: session rejected by Supabase (${
-            error?.message || 'no user'
-          }) — sign in again`,
-        },
-        { status: 401 }
-      )
-    }
-    userEmail = (data.user.email || '').toLowerCase()
-  } catch (err: any) {
-    return NextResponse.json(
-      { message: `Unauthorized: session check failed (${err?.message || err})` },
-      { status: 401 }
-    )
-  }
-
-  // Optional allowlist. If ADMIN_EMAILS is set, only those accounts may use the
-  // admin proxy. If unset, any authenticated user is allowed (set it in prod!).
-  const allowlist = (process.env.ADMIN_EMAILS || '')
-    .split(',')
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean)
-
-  if (allowlist.length > 0 && !allowlist.includes(userEmail)) {
-    return NextResponse.json({ message: 'Forbidden' }, { status: 403 })
-  }
+  const auth = await requireAdmin(req)
+  if (!auth.ok) return auth.response
 
   // --- Proxy to the real Supabase REST endpoint using the service role key ---
   const target = `${supabaseUrl}/${params.path.join('/')}${req.nextUrl.search}`

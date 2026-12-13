@@ -3,9 +3,13 @@
 import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from 'react'
 import { useRouter } from 'next/navigation'
 import { getDataClientUrl } from '@/lib/dataClient'
+import { clearDashboardCache, readDashboardCache, writeDashboardCache, type DashboardSnapshot } from '@/lib/dashboardCache'
 import { createAdminAuthClient, setAdminTokenCookie, readLegacySession, ADMIN_LEGACY_SESSION_KEY } from '@/lib/adminAuth'
 import { searchPlaces, reverseGeocode, type PlaceResult } from '@/lib/places'
 import { generateTitleSuggestions, generateDescriptionSuggestions, suggestCategory, POST_CATEGORIES, CONDITIONS, URGENCIES, STEP_TITLES, STEP_SUBTITLES, INTENT_LABELS } from '@/lib/postSuggestions'
+import { generatedTitle, isPhoneCategory, validatePhonePost, showsBatteryHealth, lockKindFor, STORAGE_OPTIONS, LOCK_STATES, WANT_LOCK_STATES, normalizeWantLockStatus, PHONE_CATEGORY_LABELS } from '@/lib/phoneListingRules'
+import { insertPostSafely } from '@/lib/postInsert'
+import { notifyMatchesForUpdatedPost } from '@/lib/postMatchNotifications'
 import Link from 'next/link'
 import { 
   LayoutDashboard, 
@@ -29,6 +33,7 @@ import {
   UsersRound,
   MessageCircle,
   Shield,
+  ShieldCheck,
   LogOut,
   Plus,
   Package,
@@ -56,6 +61,9 @@ import {
   CheckCircle2,
   Loader2,
   Crosshair,
+  UserPlus,
+  Eye,
+  EyeOff,
   type LucideIcon
 } from 'lucide-react'
 import { 
@@ -103,7 +111,7 @@ const authClient = createAdminAuthClient()
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://fbmvuhcrvswbttbhioux.supabase.co'
 
 // Wizard pieces shared by the create-post modal (mirrors the mobile screen).
-const STEP_ICONS: LucideIcon[] = [PenLine, Camera, SlidersHorizontal, CheckCircle2]
+const STEP_ICONS: LucideIcon[] = [LayoutGrid, Camera, PenLine, CheckCircle2]
 
 function WizardStepIcon({ step }: { step: number }) {
   const Icon = STEP_ICONS[step] || PenLine
@@ -214,6 +222,50 @@ interface Post {
   comments_count: number
   created_at: string
   updated_at: string
+  condition?: string | null
+  storage_gb?: number | null
+  battery_health_pct?: number | null
+  lock_status?: string | null
+  imei_last4?: string | null
+  repair_history?: string | null
+  box_included?: boolean | null
+  accessories?: string[] | null
+  want_storage_gb?: number | null
+  want_battery_min_pct?: number | null
+  want_condition?: string | null
+  want_lock_status?: string | null
+  want_box_included?: boolean | null
+  want_accessories?: string[] | null
+  verified_condition?: boolean
+}
+
+const DEFAULT_POST_FORM = {
+  user_id: '',
+  type: 'need' as 'need' | 'offer',
+  title: '',
+  description: '',
+  category: '',
+  model: '',
+  location: '',
+  price: '',
+  condition: '',
+  urgency: '',
+  status: 'active' as 'active' | 'completed' | 'closed',
+  // Seller specs (offer posts)
+  storage_gb: '',
+  battery_health_pct: '',
+  lock_status: 'unknown',
+  imei_last4: '',
+  repair_history: '',
+  box_included: false,
+  accessories: '',
+  // Buyer preferences (need posts) — never IMEI or repair history
+  want_storage_gb: '',
+  want_battery_min_pct: '',
+  want_condition: 'Any',
+  want_lock_status: 'any',
+  want_box_included: false,
+  want_accessories: '',
 }
 
 interface Message {
@@ -303,6 +355,33 @@ function formatRelativeTime(dateString: string): string {
   return formatDate(dateString)
 }
 
+function statusLabel(status: string): string {
+  if (!status) return '-'
+  if (status === 'completed') return 'Deal'
+  return status.charAt(0).toUpperCase() + status.slice(1)
+}
+
+function generatePassword(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$'
+  let password = ''
+  for (let i = 0; i < 12; i++) {
+    password += chars[Math.floor(Math.random() * chars.length)]
+  }
+  return password
+}
+
+const PAGE_IDS = navItems.map(item => item.id)
+const DEFAULT_USER_FORM = {
+  display_name: '',
+  email: '',
+  password: '',
+  user_type: 'both' as 'needs' | 'offers' | 'both',
+  phone: '',
+  location: '',
+  bio: '',
+  verified: false,
+}
+
 export default function AdminPanel() {
   const router = useRouter()
   const [currentPage, setCurrentPage] = useState('dashboard')
@@ -319,6 +398,11 @@ export default function AdminPanel() {
   const [comments, setComments] = useState<Comment[]>([])
   const [ratings, setRatings] = useState<UserRating[]>([])
   const [categories, setCategories] = useState<Category[]>([])
+  // Sidebar badge: offers whose condition nobody has inspected yet.
+  const pendingVerification = useMemo(
+    () => posts.filter(post => post.type === 'offer' && !post.verified_condition).length,
+    [posts]
+  )
   // Category editor form state
   const [newCategoryName, setNewCategoryName] = useState('')
   const [newCategoryIcon, setNewCategoryIcon] = useState('')
@@ -346,19 +430,17 @@ export default function AdminPanel() {
   const [creatingPost, setCreatingPost] = useState(false)
   const [createStep, setCreateStep] = useState(0)
   const [newPostFiles, setNewPostFiles] = useState<File[]>([])
-  const [newPost, setNewPost] = useState({
-    user_id: '',
-    type: 'need' as 'need' | 'offer',
-    title: '',
-    description: '',
-    category: '',
-    model: '',
-    location: '',
-    price: '',
-    condition: '',
-    urgency: '',
-    status: 'active' as 'active' | 'completed' | 'closed',
-  })
+  const [newPost, setNewPost] = useState({ ...DEFAULT_POST_FORM })
+
+  // Admin "create user" modal
+  const [showCreateUser, setShowCreateUser] = useState(false)
+  const [creatingUser, setCreatingUser] = useState(false)
+  const [showUserPassword, setShowUserPassword] = useState(false)
+  const [newUser, setNewUser] = useState(DEFAULT_USER_FORM)
+  const [userLocationSuggestions, setUserLocationSuggestions] = useState<PlaceResult[]>([])
+  const [userLocationSearching, setUserLocationSearching] = useState(false)
+  const [userLocationLocating, setUserLocationLocating] = useState(false)
+  const userLocationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // Which user's products are expanded in the users list
   const [expandedUser, setExpandedUser] = useState<string | null>(null)
@@ -380,6 +462,7 @@ export default function AdminPanel() {
   useEffect(() => {
     return () => {
       if (locationDebounceRef.current) clearTimeout(locationDebounceRef.current)
+      if (userLocationDebounceRef.current) clearTimeout(userLocationDebounceRef.current)
     }
   }, [])
 
@@ -393,6 +476,39 @@ export default function AdminPanel() {
       photoPreviews.forEach(preview => URL.revokeObjectURL(preview.url))
     }
   }, [photoPreviews])
+
+  // Keep the active section in the URL (?tab=...) so a reload, a shared link,
+  // or a "back" from a detail page lands on the same list instead of Dashboard.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+
+    const syncFromUrl = () => {
+      const params = new URLSearchParams(window.location.search)
+      const tab = params.get('tab') || window.location.hash.replace(/^#/, '')
+      if (PAGE_IDS.includes(tab)) setCurrentPage(tab)
+    }
+
+    syncFromUrl()
+    window.addEventListener('popstate', syncFromUrl)
+    return () => window.removeEventListener('popstate', syncFromUrl)
+  }, [])
+
+  const navigateTo = useCallback((page: string) => {
+    setCurrentPage(page)
+    setCurrentPageNum(1)
+    setSearchTerm('')
+    setUserTypeFilter('')
+    setPostTypeFilter('')
+    setPostStatusFilter('')
+    setMessageReadFilter('')
+
+    if (typeof window === 'undefined') return
+    const url = new URL(window.location.href)
+    if (page === 'dashboard') url.searchParams.delete('tab')
+    else url.searchParams.set('tab', page)
+    url.hash = ''
+    window.history.replaceState(window.history.state, '', url.toString())
+  }, [])
 
   // Check authentication, and keep the /api/supabase cookie in sync with the
   // live session (Supabase access tokens expire after ~1 hour, the cookie is
@@ -444,126 +560,152 @@ export default function AdminPanel() {
     }
   }, [router])
 
-  // Fetch data from Supabase
-  const fetchData = useCallback(async () => {
-    setLoading(true)
-    try {
-      // Fetch profiles
-      const { data: profilesData, error: profilesError } = await supabase
-        .from('profiles')
-        .select('*')
-        .order('created_at', { ascending: false })
-      
-      if (profilesError) {
-        console.error('Error fetching profiles:', profilesError)
-      } else {
-        setProfiles(profilesData || [])
+  const applySnapshot = useCallback((snapshot: DashboardSnapshot) => {
+    setProfiles(snapshot.profiles || [])
+    setPosts(snapshot.posts || [])
+    setMessages(snapshot.messages || [])
+    setComments(snapshot.comments || [])
+    setRatings(snapshot.ratings || [])
+    setCategories(snapshot.categories || [])
+    setPhoneModels(snapshot.phoneModels || [])
+    setDataLoaded(true)
+  }, [])
+
+  // Fetch every table in parallel. `background` keeps the current view on
+  // screen while a cached snapshot is quietly refreshed.
+  const loadFromSupabase = useCallback(
+    async (showResultToast: boolean, background: boolean) => {
+      if (!background) setLoading(true)
+      try {
+        const [
+          profilesRes,
+          postsRes,
+          messagesRes,
+          commentsRes,
+          ratingsRes,
+          categoriesRes,
+          modelsRes,
+        ] = await Promise.all([
+          supabase.from('profiles').select('*').order('created_at', { ascending: false }),
+          supabase.from('posts').select('*').order('created_at', { ascending: false }),
+          supabase.from('messages').select('*').order('created_at', { ascending: false }),
+          supabase.from('comments').select('*').order('created_at', { ascending: false }),
+          supabase.from('user_ratings').select('*').order('created_at', { ascending: false }),
+          // Disabled categories sort last.
+          supabase
+            .from('categories')
+            .select('*')
+            .order('enabled', { ascending: false })
+            .order('sort_order', { ascending: true }),
+          supabase
+            .from('phone_models')
+            .select('*')
+            .order('brand', { ascending: true })
+            .order('sort_order', { ascending: true }),
+        ])
+
+        const snapshot = {
+          profiles: profilesRes.data || [],
+          posts: postsRes.data || [],
+          messages: messagesRes.data || [],
+          comments: commentsRes.data || [],
+          ratings: ratingsRes.data || [],
+          categories: categoriesRes.data || [],
+          phoneModels: modelsRes.data || [],
+        }
+
+        writeDashboardCache(snapshot)
+        applySnapshot({ ...snapshot, version: 1, cachedAt: Date.now() })
+
+        const firstError =
+          profilesRes.error ||
+          postsRes.error ||
+          messagesRes.error ||
+          commentsRes.error ||
+          ratingsRes.error ||
+          categoriesRes.error ||
+          modelsRes.error
+
+        if (firstError) {
+          console.error('Data load error:', firstError)
+          if (!background) {
+            // The proxy returns an already-actionable message for 401s, so
+            // only add hints for failures that are about local configuration.
+            const hint = /credential|missing/i.test(firstError.message)
+              ? ' (check SUPABASE_SERVICE_ROLE_KEY in DealOra_admin/.env.local)'
+              : /forbidden/i.test(firstError.message)
+                ? ' (this account is not listed in ADMIN_EMAILS in .env.local)'
+                : ''
+            showToast(`Could not load data: ${firstError.message}${hint}`, 'error')
+          }
+        } else if (showResultToast) {
+          showToast('Data loaded successfully from Supabase', 'success')
+        }
+      } catch (error) {
+        console.error('Error fetching data:', error)
+        if (!background) showToast('Error loading data from Supabase', 'error')
+      } finally {
+        if (!background) setLoading(false)
       }
+    },
+    [applySnapshot]
+  )
 
-      // Fetch posts
-      const { data: postsData, error: postsError } = await supabase
-        .from('posts')
-        .select('*')
-        .order('created_at', { ascending: false })
-      
-      if (postsError) {
-        console.error('Error fetching posts:', postsError)
-      } else {
-        setPosts(postsData || [])
+  const fetchData = useCallback(
+    async (options: { force?: boolean; showResultToast?: boolean } = {}) => {
+      if (!options.force) {
+        const cached = readDashboardCache()
+        if (cached) {
+          applySnapshot(cached)
+          // Keep the cached view visible while refreshing for next time.
+          void loadFromSupabase(false, true)
+          return
+        }
       }
+      await loadFromSupabase(
+        Boolean(options.showResultToast || options.force),
+        false
+      )
+    },
+    [applySnapshot, loadFromSupabase]
+  )
 
-      // Fetch messages
-      const { data: messagesData, error: messagesError } = await supabase
-        .from('messages')
-        .select('*')
-        .order('created_at', { ascending: false })
-      
-      if (messagesError) {
-        console.error('Error fetching messages:', messagesError)
-      } else {
-        setMessages(messagesData || [])
-      }
-
-      // Fetch comments
-      const { data: commentsData, error: commentsError } = await supabase
-        .from('comments')
-        .select('*')
-        .order('created_at', { ascending: false })
-      
-      if (commentsError) {
-        console.error('Error fetching comments:', commentsError)
-      } else {
-        setComments(commentsData || [])
-      }
-
-      // Fetch ratings
-      const { data: ratingsData, error: ratingsError } = await supabase
-        .from('user_ratings')
-        .select('*')
-        .order('created_at', { ascending: false })
-      
-      if (ratingsError) {
-        console.error('Error fetching ratings:', ratingsError)
-      } else {
-        setRatings(ratingsData || [])
-      }
-
-      // Fetch categories (managed section). Disabled categories sort last.
-      const { data: categoriesData, error: categoriesError } = await supabase
-        .from('categories')
-        .select('*')
-        .order('enabled', { ascending: false })
-        .order('sort_order', { ascending: true })
-
-      if (categoriesError) {
-        console.error('Error fetching categories:', categoriesError)
-      } else {
-        setCategories(categoriesData || [])
-      }
-
-      // Fetch phone models (managed section), grouped by brand.
-      const { data: modelsData, error: modelsError } = await supabase
+  // Refresh models when opening the Models tab so newly added/edited models show up.
+  useEffect(() => {
+    if (!isAuthenticated || currentPage !== 'models') return
+    const refreshModels = async () => {
+      const { data, error } = await supabase
         .from('phone_models')
         .select('*')
         .order('brand', { ascending: true })
         .order('sort_order', { ascending: true })
-
-      if (modelsError) {
-        console.error('Error fetching phone models:', modelsError)
-      } else {
-        setPhoneModels(modelsData || [])
-      }
-
-      const firstError =
-        profilesError ||
-        postsError ||
-        messagesError ||
-        commentsError ||
-        ratingsError ||
-        categoriesError ||
-        modelsError
-      setDataLoaded(true)
-      if (firstError) {
-        console.error('Data load error:', firstError)
-        // The proxy returns an already-actionable message for 401s (it says
-        // whether the cookie is missing or Supabase rejected the token), so
-        // only add hints for failures that are genuinely about configuration.
-        const hint = /credential|missing/i.test(firstError.message)
-          ? ' (check SUPABASE_SERVICE_ROLE_KEY in DealOra_admin/.env.local)'
-          : /forbidden/i.test(firstError.message)
-            ? ' (this account is not listed in ADMIN_EMAILS in .env.local)'
-            : ''
-        showToast(`Could not load data: ${firstError.message}${hint}`, 'error')
-      } else {
-        showToast('Data loaded successfully from Supabase', 'success')
-      }
-    } catch (error) {
-      console.error('Error fetching data:', error)
-      showToast('Error loading data from Supabase', 'error')
-    } finally {
-      setLoading(false)
+      if (!error && data) setPhoneModels(data as PhoneModel[])
     }
-  }, [])
+    refreshModels()
+  }, [isAuthenticated, currentPage])
+
+  // Keep local mutations in the session cache so returning to the list is instant.
+  useEffect(() => {
+    if (!dataLoaded) return
+    writeDashboardCache({
+      profiles,
+      posts,
+      messages,
+      comments,
+      ratings,
+      categories,
+      phoneModels,
+    })
+  }, [
+    dataLoaded,
+    profiles,
+    posts,
+    messages,
+    comments,
+    ratings,
+    categories,
+    phoneModels,
+  ])
 
   // Initial data fetch
   useEffect(() => {
@@ -582,20 +724,43 @@ export default function AdminPanel() {
 
   // Buying/Selling toggle — stored as the DB's need/offer, labelled like the app.
   const handleTypeChange = (type: 'need' | 'offer') => {
-    setNewPost(prev => ({ ...prev, type }))
+    setNewPost(prev => ({
+      ...prev,
+      type,
+      title: prev.title || generatedTitle({
+        category: prev.category,
+        model: prev.model,
+        isNeed: type === 'need',
+      }),
+    }))
     const trimmed = newPost.title.trim()
     if (trimmed.length >= 3) {
-      const suggestions = generateTitleSuggestions(trimmed, type)
+      const suggestions = generateTitleSuggestions(trimmed, type, newPost.category, newPost.model)
       setTitleSuggestions(suggestions)
       setShowTitleSuggestions(suggestions.length > 0)
     }
   }
 
-  // Title suggestions while typing, plus the mobile's auto category pick.
+  // Category is a phone brand. Changing it refreshes the model and the default
+  // title, exactly like the mobile phone-selection card.
+  const handleCategoryChange = (category: string) => {
+    setNewPost(prev => ({
+      ...prev,
+      category,
+      model: '',
+      title: prev.title || generatedTitle({
+        category,
+        model: '',
+        isNeed: prev.type === 'need',
+      }),
+    }))
+  }
+
+  // Title suggestions while typing, plus the brand-only auto category pick.
   const handleTitleChange = (value: string) => {
     const trimmed = value.trim()
     if (trimmed.length >= 3) {
-      const suggestions = generateTitleSuggestions(trimmed, newPost.type)
+      const suggestions = generateTitleSuggestions(trimmed, newPost.type, newPost.category, newPost.model)
       setTitleSuggestions(suggestions)
       setShowTitleSuggestions(suggestions.length > 0)
     } else {
@@ -603,12 +768,11 @@ export default function AdminPanel() {
       setShowTitleSuggestions(false)
     }
 
-    const suggested =
-      value.length >= 5 && !newPost.category ? suggestCategory(value, newPost.description) : ''
+    const suggested = value.length >= 5 && !newPost.category ? suggestCategory(value) : ''
     setNewPost(prev => ({
       ...prev,
       title: value,
-      category: suggested && suggested !== 'Other' ? suggested : prev.category,
+      category: suggested || prev.category,
     }))
   }
 
@@ -626,7 +790,7 @@ export default function AdminPanel() {
       return
     }
     if (newPost.title.trim().length >= 3) {
-      const suggestions = generateTitleSuggestions(newPost.title.trim(), newPost.type)
+      const suggestions = generateTitleSuggestions(newPost.title.trim(), newPost.type, newPost.category, newPost.model)
       setTitleSuggestions(suggestions)
       setShowTitleSuggestions(suggestions.length > 0)
     } else {
@@ -640,9 +804,16 @@ export default function AdminPanel() {
       title: newPost.title,
       type: newPost.type,
       category: newPost.category || undefined,
+      model: newPost.model || undefined,
       condition: newPost.condition,
       location: newPost.location,
       price: newPost.price,
+      storageGb: newPost.type === 'offer' ? newPost.storage_gb : newPost.want_storage_gb,
+      batteryHealthPct:
+        newPost.type === 'offer' ? newPost.battery_health_pct : newPost.want_battery_min_pct,
+      lockStatus: newPost.type === 'offer' ? newPost.lock_status : undefined,
+      boxIncluded: newPost.type === 'offer' ? newPost.box_included : newPost.want_box_included,
+      accessories: newPost.type === 'offer' ? newPost.accessories : newPost.want_accessories,
     })
     if (drafts.length === 0) return
     setDescriptionSuggestions(drafts)
@@ -722,42 +893,90 @@ export default function AdminPanel() {
     )
   }
 
+  // Location picker for the create-user modal, same search/geocode behaviour
+  // as the post wizard and the mobile app's city field.
+  const handleUserLocationChange = (value: string) => {
+    setNewUser(prev => ({ ...prev, location: value }))
+    if (userLocationDebounceRef.current) clearTimeout(userLocationDebounceRef.current)
+
+    if (value.trim().length < 3) {
+      setUserLocationSuggestions([])
+      setUserLocationSearching(false)
+      return
+    }
+
+    setUserLocationSearching(true)
+    userLocationDebounceRef.current = setTimeout(async () => {
+      const results = await searchPlaces(value)
+      setUserLocationSuggestions(results)
+      setUserLocationSearching(false)
+    }, 450)
+  }
+
+  const handleSelectUserLocation = (place: PlaceResult) => {
+    if (userLocationDebounceRef.current) clearTimeout(userLocationDebounceRef.current)
+    setNewUser(prev => ({ ...prev, location: place.name }))
+    setUserLocationSuggestions([])
+    setUserLocationSearching(false)
+  }
+
+  const handleUseCurrentUserLocation = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      showToast('Could not get your location. Enable location access and try again.', 'error')
+      return
+    }
+
+    setUserLocationLocating(true)
+    navigator.geolocation.getCurrentPosition(
+      async position => {
+        const place = await reverseGeocode(position.coords.latitude, position.coords.longitude)
+        setUserLocationLocating(false)
+        if (!place) {
+          showToast('Could not get your location. Enable location access and try again.', 'error')
+          return
+        }
+        handleSelectUserLocation(place)
+      },
+      () => {
+        setUserLocationLocating(false)
+        showToast('Could not get your location. Enable location access and try again.', 'error')
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    )
+  }
+
   // Per-step validation, with the mobile app's exact messages.
   const validateCreateStep = (step: number): boolean => {
-    switch (step) {
-      case 0:
-        if (!newPost.title.trim()) {
-          showToast('Please enter a title for your post', 'error')
-          return false
-        }
-        return true
-      case 1:
-        if (newPost.type === 'offer' && newPostFiles.length === 0) {
-          showToast('Please add at least one photo for your listing', 'error')
-          return false
-        }
-        return true
-      case 2: {
-        const priceText = newPost.price.trim()
-        if (!priceText) {
-          showToast(
-            newPost.type === 'offer'
-              ? 'Please enter a price for your listing'
-              : 'Please enter your maximum budget',
-            'error'
-          )
-          return false
-        }
-        const price = parseFloat(priceText)
-        if (isNaN(price) || price <= 0) {
-          showToast('Please enter a valid price', 'error')
-          return false
-        }
-        return true
+    if (step === 0) {
+      // Basics is category + model only; the title is validated in Details.
+      if (!isPhoneCategory(newPost.category)) {
+        showToast('Choose Samsung or iPhone as the category', 'error')
+        return false
       }
-      default:
-        return true
+      return true
     }
+    if (step === 1) {
+      if (newPost.type === 'offer' && newPostFiles.length === 0) {
+        showToast('Please add at least one photo for your listing', 'error')
+        return false
+      }
+      return true
+    }
+    if (step === 2) {
+      const problem = validatePhonePost({
+        title: newPost.title,
+        category: newPost.category,
+        isOffer: newPost.type === 'offer',
+        hasPhoto: newPostFiles.length > 0,
+        price: parseFloat(newPost.price),
+      })
+      if (problem) {
+        showToast(problem, 'error')
+        return false
+      }
+      return true
+    }
+    return true
   }
 
   const isLastCreateStep = createStep === STEP_TITLES.length - 1
@@ -773,6 +992,7 @@ export default function AdminPanel() {
   // Logout function
   const handleLogout = () => {
     localStorage.removeItem(ADMIN_LEGACY_SESSION_KEY)
+    clearDashboardCache()
     setAdminTokenCookie()
     router.push('/login')
     // Revoke server-side too, otherwise the refresh token stays valid for 7 days.
@@ -803,40 +1023,122 @@ export default function AdminPanel() {
   }
 
   // Actions
-  const handleVerifyUser = async (userId: string, currentVerified: boolean) => {
-    try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({ verified: !currentVerified })
-        .eq('id', userId)
-
-      if (error) throw error
-
-      setProfiles(profiles.map(p => 
-        p.id === userId ? { ...p, verified: !currentVerified } : p
-      ))
-      showToast('User verification updated', 'success')
-    } catch (error) {
-      console.error('Error updating user:', error)
-      showToast('Error updating user', 'error')
-    }
+  // profiles.verified is trigger-protected: a direct write is rejected, which is
+  // why this button used to fail silently. Verification now lives in the queue,
+  // where an actor, a reason and an audit row are mandatory.
+  const handleVerifyUser = () => {
+    router.push('/verification?tab=sellers')
   }
 
   const handleDeleteUser = async (userId: string) => {
-    try {
-      const { error } = await supabase
-        .from('profiles')
-        .delete()
-        .eq('id', userId)
+    const target = profiles.find(p => p.id === userId)
+    if (!window.confirm(`Delete ${target?.display_name || 'this user'}? This cannot be undone.`)) {
+      return
+    }
 
-      if (error) throw error
+    try {
+      const res = await fetch(`/api/admin/users?id=${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.message || 'Error deleting user')
 
       setProfiles(profiles.filter(p => p.id !== userId))
       showToast('User deleted successfully', 'success')
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error deleting user:', error)
-      showToast('Error deleting user', 'error')
+      showToast(error?.message || 'Error deleting user', 'error')
     }
+  }
+
+  const openCreateUser = () => {
+    setNewUser({ ...DEFAULT_USER_FORM, password: generatePassword() })
+    setUserLocationSuggestions([])
+    setUserLocationSearching(false)
+    setShowUserPassword(true)
+    setShowCreateUser(true)
+  }
+
+  const closeCreateUser = () => {
+    if (creatingUser) return
+    if (userLocationDebounceRef.current) clearTimeout(userLocationDebounceRef.current)
+    setShowCreateUser(false)
+    setNewUser(DEFAULT_USER_FORM)
+    setUserLocationSuggestions([])
+    setUserLocationSearching(false)
+    setShowUserPassword(false)
+  }
+
+  const handleCreateUser = async () => {
+    const displayName = newUser.display_name.trim()
+    const email = newUser.email.trim().toLowerCase()
+
+    if (!displayName) {
+      showToast("Enter the user's full name", 'error')
+      return
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      showToast('Enter a valid email address', 'error')
+      return
+    }
+    if (newUser.password.length < 6) {
+      showToast('Password must be at least 6 characters', 'error')
+      return
+    }
+
+    setCreatingUser(true)
+    try {
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...newUser,
+          display_name: displayName,
+          email,
+        }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(payload?.message || 'Could not create user')
+
+      setProfiles(prev => [payload.user as Profile, ...prev])
+      if (userLocationDebounceRef.current) clearTimeout(userLocationDebounceRef.current)
+      setShowCreateUser(false)
+      setNewUser(DEFAULT_USER_FORM)
+      setUserLocationSuggestions([])
+      setUserLocationSearching(false)
+      setShowUserPassword(false)
+      showToast(`${displayName} was created`, 'success')
+    } catch (error: any) {
+      console.error('Error creating user:', error)
+      showToast(error?.message || 'Could not create user', 'error')
+    } finally {
+      setCreatingUser(false)
+    }
+  }
+
+  const handleExportUsers = () => {
+    const header = ['Name', 'Type', 'Location', 'Phone', 'Rating', 'Verified', 'Joined']
+    const rows = filteredProfiles.map(p => [
+      p.display_name || '',
+      p.user_type || '',
+      p.location || '',
+      p.phone || '',
+      String(p.rating ?? 0),
+      p.verified ? 'Yes' : 'No',
+      formatDate(p.created_at),
+    ])
+    const csv = [header, ...rows]
+      .map(row => row.map(value => `"${value.replace(/"/g, '""')}"`).join(','))
+      .join('\n')
+
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `sharehub-users-${new Date().toISOString().slice(0, 10)}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+    showToast(`Exported ${rows.length} users`, 'success')
   }
 
   // ---- Category management ----------------------------------------------
@@ -879,6 +1181,10 @@ export default function AdminPanel() {
       showToast('Enter a category name', 'error')
       return
     }
+    if (!isPhoneCategory(name)) {
+      showToast('Dealora only supports Samsung and iPhone', 'error')
+      return
+    }
     setSavingCategory(true)
     try {
       const maxSort = categories.reduce((m, c) => Math.max(m, c.sort_order), 0)
@@ -916,6 +1222,10 @@ export default function AdminPanel() {
   const handleRenameCategory = async (category: Category, name: string) => {
     const trimmed = name.trim()
     if (!trimmed || trimmed === category.name) return
+    if (!isPhoneCategory(trimmed)) {
+      showToast('Dealora only supports Samsung and iPhone', 'error')
+      return
+    }
     try {
       const { error } = await supabase
         .from('categories')
@@ -977,6 +1287,10 @@ export default function AdminPanel() {
   }
 
   const handleDeleteCategory = async (category: Category) => {
+    if (isPhoneCategory(category.name)) {
+      showToast('Samsung and iPhone are required and cannot be deleted', 'error')
+      return
+    }
     try {
       const { error } = await supabase
         .from('categories')
@@ -1025,6 +1339,10 @@ export default function AdminPanel() {
     const name = newModelName.trim()
     if (!brand) {
       showToast('Select a brand first', 'error')
+      return
+    }
+    if (!isPhoneCategory(brand)) {
+      showToast('Dealora only supports Samsung and iPhone', 'error')
       return
     }
     if (!name) {
@@ -1153,15 +1471,36 @@ export default function AdminPanel() {
     try {
       const { error } = await supabase
         .from('posts')
-        .update({ status })
+        .update({ status, updated_at: new Date().toISOString() })
         .eq('id', postId)
 
       if (error) throw error
 
-      setPosts(posts.map(p => 
+      const updatedPost = posts.find(p => p.id === postId)
+      setPosts(posts.map(p =>
         p.id === postId ? { ...p, status } : p
       ))
-      showToast('Post status updated', 'success')
+
+      let notifiedUsers = 0
+      if (status === 'active' && updatedPost) {
+        try {
+          const result = await notifyMatchesForUpdatedPost(
+            supabase,
+            { ...updatedPost, status },
+            `admin-status-${postId}-${Date.now()}`
+          )
+          notifiedUsers = result.notifiedUsers
+        } catch (notifyError) {
+          console.error('Error sending match notifications:', notifyError)
+        }
+      }
+
+      showToast(
+        notifiedUsers > 0
+          ? `Post status updated · ${notifiedUsers} match notification${notifiedUsers === 1 ? '' : 's'} sent`
+          : 'Post status updated',
+        'success'
+      )
     } catch (error) {
       console.error('Error updating post:', error)
       showToast('Error updating post', 'error')
@@ -1179,19 +1518,7 @@ export default function AdminPanel() {
     setLocationSuggestions([])
     setLocationSearching(false)
     if (locationDebounceRef.current) clearTimeout(locationDebounceRef.current)
-    setNewPost({
-      user_id: '',
-      type: 'need',
-      title: '',
-      description: '',
-      category: '',
-      model: '',
-      location: '',
-      price: '',
-      condition: '',
-      urgency: '',
-      status: 'active',
-    })
+    setNewPost({ ...DEFAULT_POST_FORM })
   }
 
   const handleCreatePost = async () => {
@@ -1199,29 +1526,16 @@ export default function AdminPanel() {
       showToast('Please select the user this post belongs to', 'error')
       return
     }
-    if (!newPost.title.trim()) {
-      showToast('Please enter a title for your post', 'error')
-      return
-    }
-
-    const priceText = newPost.price.trim()
-    if (!priceText) {
-      showToast(
-        newPost.type === 'offer'
-          ? 'Please enter a price for your listing'
-          : 'Please enter your maximum budget',
-        'error'
-      )
-      return
-    }
-    const price = parseFloat(priceText)
-    if (isNaN(price) || price <= 0) {
-      showToast('Please enter a valid price', 'error')
-      return
-    }
-
-    if (newPost.type === 'offer' && newPostFiles.length === 0) {
-      showToast('Please add at least one photo for your listing', 'error')
+    const price = parseFloat(newPost.price)
+    const problem = validatePhonePost({
+      title: newPost.title,
+      category: newPost.category,
+      isOffer: newPost.type === 'offer',
+      hasPhoto: newPostFiles.length > 0,
+      price,
+    })
+    if (problem) {
+      showToast(problem, 'error')
       return
     }
 
@@ -1239,23 +1553,57 @@ export default function AdminPanel() {
         imageUrls.push(`${supabaseUrl}/storage/v1/object/public/post-images/${path}`)
       }
 
-      const { data, error } = await supabase
-        .from('posts')
-        .insert({
-          user_id: newPost.user_id,
-          type: newPost.type,
-          title: newPost.title.trim(),
-          description: newPost.description.trim() || null,
-          category: newPost.category.trim() || null,
-          model: newPost.model.trim() || null,
-          location: newPost.location.trim() || null,
-          price,
-          images: imageUrls.length > 0 ? imageUrls : null,
-          status: newPost.status,
-        })
-        .select()
-        .single()
+      const isOffer = newPost.type === 'offer'
+      const accessories = (value: string) =>
+        value.split(',').map(item => item.trim()).filter(Boolean)
+      const numericOrNull = (value: string) => {
+        const parsed = parseInt(value, 10)
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+      }
 
+      // Offer posts store what the phone actually is; need posts store what the
+      // buyer wants. IMEI and repair history are never written for a need post.
+      const postPayload: Record<string, unknown> = {
+        user_id: newPost.user_id,
+        type: newPost.type,
+        title: newPost.title.trim(),
+        description: newPost.description.trim() || null,
+        category: newPost.category.trim(),
+        model: newPost.model.trim() || null,
+        location: newPost.location.trim() || null,
+        price,
+        images: imageUrls.length > 0 ? imageUrls : null,
+        status: newPost.status,
+        condition: isOffer ? newPost.condition || null : null,
+        storage_gb: isOffer
+          ? numericOrNull(newPost.storage_gb)
+          : numericOrNull(newPost.want_storage_gb),
+        battery_health_pct:
+          isOffer && showsBatteryHealth(newPost.category)
+            ? numericOrNull(newPost.battery_health_pct)
+            : null,
+        // lock_status is a seller-only field. Buyer preference goes in its own column.
+        lock_status: isOffer ? newPost.lock_status || 'unknown' : null,
+        want_lock_status: isOffer
+          ? null
+          : normalizeWantLockStatus(newPost.want_lock_status),
+        box_included: isOffer ? newPost.box_included : newPost.want_box_included,
+        accessories: isOffer
+          ? accessories(newPost.accessories)
+          : accessories(newPost.want_accessories),
+        imei_last4: isOffer ? newPost.imei_last4.trim() || null : null,
+        repair_history: isOffer ? newPost.repair_history.trim() || null : null,
+        want_storage_gb: isOffer ? null : numericOrNull(newPost.want_storage_gb),
+        want_battery_min_pct:
+          !isOffer && showsBatteryHealth(newPost.category)
+            ? numericOrNull(newPost.want_battery_min_pct)
+            : null,
+        want_condition: isOffer ? null : newPost.want_condition || 'Any',
+        want_box_included: isOffer ? false : newPost.want_box_included,
+        want_accessories: isOffer ? null : accessories(newPost.want_accessories),
+      }
+
+      const { data, error } = await insertPostSafely(supabase, postPayload)
       if (error) throw error
 
       if (data) setPosts([data, ...posts])
@@ -1340,7 +1688,7 @@ export default function AdminPanel() {
   }
 
   const handleRefresh = () => {
-    fetchData()
+    void fetchData({ force: true, showResultToast: true })
   }
 
   // Chart data
@@ -1570,7 +1918,7 @@ export default function AdminPanel() {
                           </td>
                           <td className="px-4 py-3">
                             <span className={`badge ${post.status === 'active' ? 'bg-green-100 text-green-800' : post.status === 'completed' ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-800'}`}>
-                              {post.status}
+                              {statusLabel(post.status)}
                             </span>
                           </td>
                         </tr>
@@ -1606,10 +1954,16 @@ export default function AdminPanel() {
                   onChange={(e) => setSearchTerm(e.target.value)}
                 />
               </div>
-              <button className="btn btn-secondary">
-                <Download size={16} />
-                Export
-              </button>
+              <div className="flex items-center gap-2">
+                <button className="btn btn-primary" onClick={openCreateUser}>
+                  <UserPlus size={16} />
+                  Add User
+                </button>
+                <button className="btn btn-secondary" onClick={handleExportUsers}>
+                  <Download size={16} />
+                  Export
+                </button>
+              </div>
             </div>
 
             <div className="card overflow-hidden">
@@ -1684,14 +2038,20 @@ export default function AdminPanel() {
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-2">
                             <button 
-                              onClick={() => handleVerifyUser(profile.id, profile.verified)}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleVerifyUser()
+                              }}
                               className="p-2 rounded-lg hover:bg-green-100 text-green-600"
-                              title={profile.verified ? 'Unverify' : 'Verify'}
+                              title="Manage verification in the queue"
                             >
                               <Shield size={16} />
                             </button>
                             <button 
-                              onClick={() => handleDeleteUser(profile.id)}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleDeleteUser(profile.id)
+                              }}
                               className="p-2 rounded-lg hover:bg-red-100 text-red-600"
                               title="Delete"
                             >
@@ -1738,7 +2098,7 @@ export default function AdminPanel() {
                                           <td className="px-4 py-2 text-slate-600">{post.category || '-'}</td>
                                           <td className="px-4 py-2 text-slate-600">{post.price ?? 0} Birr</td>
                                           <td className="px-4 py-2">
-                                            <span className={`badge ${post.status === 'active' ? 'bg-green-100 text-green-800' : post.status === 'completed' ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-800'}`}>{post.status}</span>
+                                            <span className={`badge ${post.status === 'active' ? 'bg-green-100 text-green-800' : post.status === 'completed' ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-800'}`}>{statusLabel(post.status)}</span>
                                           </td>
                                           <td className="px-4 py-2 text-slate-600">{formatDate(post.created_at)}</td>
                                           <td className="px-4 py-2">
@@ -1793,6 +2153,29 @@ export default function AdminPanel() {
       case 'posts':
         return (
           <div className="animate-fadeIn">
+            <div className="flex flex-wrap items-center gap-2 mb-4">
+              {[
+                { value: '', label: 'All posts', count: posts.length, color: 'bg-slate-100 text-slate-700' },
+                { value: 'active', label: 'Active', count: posts.filter(p => p.status === 'active').length, color: 'bg-green-100 text-green-800' },
+                { value: 'completed', label: 'Deal', count: posts.filter(p => p.status === 'completed').length, color: 'bg-yellow-100 text-yellow-800' },
+                { value: 'closed', label: 'Closed', count: posts.filter(p => p.status === 'closed').length, color: 'bg-red-100 text-red-800' },
+              ].map(item => (
+                <button
+                  key={item.value || 'all'}
+                  onClick={() => setPostStatusFilter(item.value)}
+                  className={`badge gap-1.5 px-3 py-1.5 transition ${
+                    postStatusFilter === item.value
+                      ? `${item.color} ring-2 ring-blue-500 ring-offset-1`
+                      : 'bg-white text-slate-500 hover:bg-slate-50'
+                  }`}
+                >
+                  {item.label}
+                  <span className="rounded-full bg-white/70 px-1.5 text-[10px] font-semibold">
+                    {item.count}
+                  </span>
+                </button>
+              ))}
+            </div>
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
               <div className="flex flex-wrap gap-3">
                 <select 
@@ -1811,7 +2194,7 @@ export default function AdminPanel() {
                 >
                   <option value="">All Status</option>
                   <option value="active">Active</option>
-                  <option value="completed">Completed</option>
+                  <option value="completed">Deal</option>
                   <option value="closed">Closed</option>
                 </select>
                 <input
@@ -1905,7 +2288,7 @@ export default function AdminPanel() {
                         <td className="px-4 py-3 text-slate-600">{post.likes_count || 0}</td>
                         <td className="px-4 py-3">
                           <span className={`badge ${post.status === 'active' ? 'bg-green-100 text-green-800' : post.status === 'completed' ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-800'}`}>
-                            {post.status}
+                            {statusLabel(post.status)}
                           </span>
                         </td>
                         <td className="px-4 py-3 text-slate-600">{formatDate(post.created_at)}</td>
@@ -1917,7 +2300,7 @@ export default function AdminPanel() {
                               className="form-select w-28 text-sm"
                             >
                               <option value="active">Active</option>
-                              <option value="completed">Completed</option>
+                              <option value="completed">Deal</option>
                               <option value="closed">Closed</option>
                             </select>
                             <button 
@@ -2388,23 +2771,27 @@ export default function AdminPanel() {
         return (
           <div className="animate-fadeIn">
             <div className="card p-6 mb-6">
-              <h3 className="text-lg font-semibold mb-1">Add Category</h3>
+              <h3 className="text-lg font-semibold mb-1">Phone brands</h3>
               <p className="text-sm text-slate-500 mb-4">
-                Enabled categories appear to buyers and sellers in the mobile app
-                (Feed, Explore, Create Post). Dealora is phones-first, so the live
-                categories are brands.
+                Dealora is phone-only: the only supported categories are Samsung
+                and iPhone. Enabled brands appear in the app&apos;s Create Post flow.
               </p>
               <div className="flex flex-col md:flex-row gap-3">
-                <input
-                  type="text"
-                  placeholder="Category name (e.g. Tecno)"
-                  className="form-input flex-1"
+                <select
+                  className="form-select flex-1"
                   value={newCategoryName}
                   onChange={(e) => setNewCategoryName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleAddCategory()
                   }}
-                />
+                >
+                  <option value="">Select a phone brand</option>
+                  {PHONE_CATEGORY_LABELS
+                    .filter(label => !categories.some(c => c.name.toLowerCase() === label.toLowerCase()))
+                    .map(label => (
+                      <option key={label} value={label}>{label}</option>
+                    ))}
+                </select>
                 <input
                   type="text"
                   placeholder="Icon key (optional, e.g. android)"
@@ -2504,10 +2891,7 @@ export default function AdminPanel() {
       }
 
       case 'models': {
-        const brandsWithModels = Array.from(new Set(phoneModels.map(m => m.brand)))
-        const brandOptions = Array.from(
-          new Set([...categories.map(c => c.name), ...brandsWithModels])
-        ).sort((a, b) => a.localeCompare(b))
+        const brandOptions = [...PHONE_CATEGORY_LABELS]
         const addBrand = newModelBrand || modelBrandFilter || brandOptions[0] || ''
         const visibleModels = phoneModels
           .filter(m => !modelBrandFilter || m.brand === modelBrandFilter)
@@ -2519,10 +2903,15 @@ export default function AdminPanel() {
         return (
           <div className="animate-fadeIn">
             <div className="card p-6 mb-6">
-              <h3 className="text-lg font-semibold mb-1">Add Model</h3>
+              <div className="flex items-start justify-between gap-4 mb-1">
+                <h3 className="text-lg font-semibold">Add Model</h3>
+                <Link href="/models" className="text-sm font-medium text-blue-600 hover:text-blue-700">
+                  Open RAM/Storage options editor →
+                </Link>
+              </div>
               <p className="text-sm text-slate-500 mb-4">
                 Models appear in the mobile app&apos;s Model dropdown after the
-                matching brand is selected. List newest models first.
+                matching brand is selected. Set per-model RAM/storage options in the editor. List newest models first.
               </p>
               <div className="flex flex-col md:flex-row gap-3">
                 <select
@@ -2744,10 +3133,10 @@ export default function AdminPanel() {
             return (
               <button
                 key={item.id}
-                onClick={() => setCurrentPage(item.id)}
+                onClick={() => navigateTo(item.id)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors ${
                   currentPage === item.id 
-                    ? 'bg-primary-600 text-white' 
+                    ? 'bg-primary-600 text-white'
                     : 'text-slate-400 hover:bg-slate-700 hover:text-white'
                 }`}
               >
@@ -2756,6 +3145,27 @@ export default function AdminPanel() {
               </button>
             )
           })}
+          <Link
+            href="/verification"
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors ${
+              pendingVerification > 0
+                ? 'text-amber-300 hover:bg-slate-700 hover:text-white'
+                : 'text-slate-400 hover:bg-slate-700 hover:text-white'
+            }`}
+            title="Condition verification queue"
+          >
+            <ShieldCheck size={20} />
+            {sidebarOpen && (
+              <span className="flex-1 text-left">
+                Verification
+                {pendingVerification > 0 && (
+                  <span className="ml-2 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                    {pendingVerification}
+                  </span>
+                )}
+              </span>
+            )}
+          </Link>
         </nav>
 
         <div className="absolute bottom-0 left-0 right-0 p-3 border-t border-slate-700 space-y-2">
@@ -2876,14 +3286,24 @@ export default function AdminPanel() {
               <p className="mt-1.5 text-[13px] leading-snug text-white/90">
                 {STEP_SUBTITLES[createStep]}
               </p>
-              <div className="mt-4 flex gap-1.5">
-                {STEP_TITLES.map((_, index) => (
-                  <div
-                    key={index}
-                    className={`h-1.5 flex-1 rounded-full ${
-                      index <= createStep ? 'bg-white' : 'bg-white/30'
-                    }`}
-                  />
+              <div className="mt-4 grid grid-cols-4 gap-1.5">
+                {STEP_TITLES.map((title, index) => (
+                  <div key={title}>
+                    <div
+                      className={`h-1.5 rounded-full ${
+                        index <= createStep ? 'bg-white' : 'bg-white/30'
+                      }`}
+                    />
+                    <p
+                      className={`mt-1 text-[11px] font-medium truncate ${
+                        index === createStep
+                          ? 'text-white'
+                          : 'text-white/60'
+                      }`}
+                    >
+                      {title}
+                    </p>
+                  </div>
                 ))}
               </div>
             </div>
@@ -2934,94 +3354,70 @@ export default function AdminPanel() {
                     </div>
                   </div>
 
-                  {/* Details */}
+                  {/* Phone selection: category, then model, then the title */}
                   <div className="rounded-xl border border-slate-200 p-4">
                     <div className="flex items-start gap-3">
                       <div className="p-2 rounded-lg bg-primary-50 text-primary-600">
-                        <PenLine size={18} />
+                        <Smartphone size={18} />
                       </div>
                       <div className="flex-1">
-                        <h4 className="text-sm font-semibold text-slate-800">Details</h4>
+                        <h4 className="text-sm font-semibold text-slate-800">
+                          Brand &amp; model
+                        </h4>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Describe what you are posting
+                          Dealora is phone-only: Samsung or iPhone
                         </p>
                       </div>
                     </div>
-
-                    <div className="mt-3 space-y-4">
+                    <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div>
                         <label className="block text-sm font-medium text-slate-700 mb-1">
-                          Title <span className="text-red-500">*</span>
+                          Category <span className="text-red-500">*</span>
                         </label>
-                        <div className="relative">
-                          <input
-                            type="text"
-                            maxLength={100}
-                            className="form-input w-full pr-11"
-                            placeholder="What do you want to buy or sell?"
-                            value={newPost.title}
-                            onChange={(e) => handleTitleChange(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            onClick={toggleTitleSuggestions}
-                            className="absolute right-1.5 top-1/2 z-10 -translate-y-1/2 p-1.5 rounded-full hover:bg-primary-50 text-primary-600"
-                            aria-label="Get title suggestions"
-                          >
-                            <Sparkles size={18} />
-                          </button>
-                        </div>
-                        {showTitleSuggestions && titleSuggestions.length > 0 && (
-                          <SuggestionBox
-                            title="AI title suggestions"
-                            suggestions={titleSuggestions}
-                            onSelect={handleSelectTitle}
-                            onDismiss={() => {
-                              setTitleSuggestions([])
-                              setShowTitleSuggestions(false)
-                            }}
-                          />
+                        <select
+                          className="form-select w-full"
+                          value={newPost.category}
+                          onChange={e => handleCategoryChange(e.target.value)}
+                        >
+                          <option value="">Select a brand</option>
+                          {(categories.filter(c => c.enabled).map(c => c.name).length > 0
+                            ? categories.filter(c => c.enabled).map(c => c.name)
+                            : POST_CATEGORIES
+                          ).map(category => (
+                            <option key={category} value={category}>
+                              {category}
+                            </option>
+                          ))}
+                        </select>
+                        {newPost.category && !isPhoneCategory(newPost.category) && (
+                          <p className="text-xs text-red-600 mt-1">
+                            Only Samsung or iPhone are allowed
+                          </p>
                         )}
                       </div>
-
                       <div>
                         <label className="block text-sm font-medium text-slate-700 mb-1">
-                          Description
+                          Model
                         </label>
-                        <textarea
-                          className="form-input w-full"
-                          rows={4}
-                          maxLength={500}
-                          placeholder="Add more details..."
-                          value={newPost.description}
-                          onChange={(e) => setNewPost({ ...newPost, description: e.target.value })}
-                        />
-                        <div className="mt-1 flex items-center justify-between">
-                          <span className="text-xs text-slate-500">Not sure what to write?</span>
-                          <button
-                            type="button"
-                            onClick={handleSuggestDescription}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-primary-600 hover:text-primary-700"
-                          >
-                            <Sparkles size={14} />
-                            Suggest
-                          </button>
-                        </div>
-                        {showDescriptionSuggestions && descriptionSuggestions.length > 0 && (
-                          <SuggestionBox
-                            title="AI description suggestions"
-                            suggestions={descriptionSuggestions}
-                            onSelect={handleSelectDescription}
-                            onDismiss={() => {
-                              setDescriptionSuggestions([])
-                              setShowDescriptionSuggestions(false)
-                            }}
-                            previewLines={3}
-                          />
-                        )}
+                        <select
+                          className="form-select w-full"
+                          value={newPost.model}
+                          onChange={e => setNewPost({ ...newPost, model: e.target.value })}
+                        >
+                          <option value="">Select a model (optional)</option>
+                          {phoneModels
+                            .filter(m => m.enabled && m.brand === newPost.category)
+                            .sort((a, b) => a.sort_order - b.sort_order)
+                            .map(model => (
+                              <option key={model.id} value={model.name}>
+                                {model.name}
+                              </option>
+                            ))}
+                        </select>
                       </div>
                     </div>
                   </div>
+
                 </>
               )}
 
@@ -3106,17 +3502,18 @@ export default function AdminPanel() {
 
               {createStep === 2 && (
                 <>
+                  {/* Title and description — the app's Details step starts here */}
                   <div className="rounded-xl border border-slate-200 p-4">
                     <div className="flex items-start gap-3">
                       <div className="p-2 rounded-lg bg-primary-50 text-primary-600">
-                        <LayoutGrid size={18} />
+                        <PenLine size={18} />
                       </div>
                       <div className="flex-1">
                         <h4 className="text-sm font-semibold text-slate-800">
-                          Category &amp; Location
+                          Title &amp; description
                         </h4>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Help the right people find you
+                          Describe what you are posting
                         </p>
                       </div>
                     </div>
@@ -3124,56 +3521,94 @@ export default function AdminPanel() {
                     <div className="mt-3 space-y-4">
                       <div>
                         <label className="block text-sm font-medium text-slate-700 mb-1">
-                          Category
+                          Title <span className="text-red-500">*</span>
                         </label>
-                        <select
-                          className="form-select w-full"
-                          value={newPost.category}
-                          onChange={e => {
-                            const category = e.target.value
-                            setNewPost({ ...newPost, category, model: '' })
-                          }}
-                        >
-                          <option value="">Select a category</option>
-                          {(categories.filter(c => c.enabled).map(c => c.name).length > 0
-                            ? categories.filter(c => c.enabled).map(c => c.name)
-                            : POST_CATEGORIES
-                          ).map(category => (
-                            <option key={category} value={category}>
-                              {category}
-                            </option>
-                          ))}
-                        </select>
-                        {!newPost.category && (
-                          <p className="text-xs text-slate-400 mt-1">
-                            Picked for you automatically once your title is specific enough
-                          </p>
+                        <div className="relative">
+                          <input
+                            type="text"
+                            maxLength={100}
+                            className="form-input w-full pr-11"
+                            placeholder="What do you want to buy or sell?"
+                            value={newPost.title}
+                            onChange={(e) => handleTitleChange(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            onClick={toggleTitleSuggestions}
+                            className="absolute right-1.5 top-1/2 z-10 -translate-y-1/2 p-1.5 rounded-full hover:bg-primary-50 text-primary-600"
+                            aria-label="Get title suggestions"
+                          >
+                            <Sparkles size={18} />
+                          </button>
+                        </div>
+                        {showTitleSuggestions && titleSuggestions.length > 0 && (
+                          <SuggestionBox
+                            title="Suggested titles"
+                            suggestions={titleSuggestions}
+                            onSelect={handleSelectTitle}
+                            onDismiss={() => {
+                              setTitleSuggestions([])
+                              setShowTitleSuggestions(false)
+                            }}
+                          />
                         )}
                       </div>
 
-                      {phoneModels.filter(m => m.enabled && m.brand === newPost.category).length > 0 && (
-                        <div>
-                          <label className="block text-sm font-medium text-slate-700 mb-1">
-                            Model
-                          </label>
-                          <select
-                            className="form-select w-full"
-                            value={newPost.model}
-                            onChange={e => setNewPost({ ...newPost, model: e.target.value })}
+                      <div>
+                        <label className="block text-sm font-medium text-slate-700 mb-1">
+                          Description
+                        </label>
+                        <textarea
+                          className="form-input w-full"
+                          rows={4}
+                          maxLength={500}
+                          placeholder="Add more details..."
+                          value={newPost.description}
+                          onChange={(e) => setNewPost({ ...newPost, description: e.target.value })}
+                        />
+                        <div className="mt-1 flex items-center justify-between">
+                          <span className="text-xs text-slate-500">Not sure what to write?</span>
+                          <button
+                            type="button"
+                            onClick={handleSuggestDescription}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-primary-600 hover:text-primary-700"
                           >
-                            <option value="">Select a model (optional)</option>
-                            {phoneModels
-                              .filter(m => m.enabled && m.brand === newPost.category)
-                              .sort((a, b) => a.sort_order - b.sort_order)
-                              .map(model => (
-                                <option key={model.id} value={model.name}>
-                                  {model.name}
-                                </option>
-                              ))}
-                          </select>
+                            <Sparkles size={14} />
+                            Suggest
+                          </button>
                         </div>
-                      )}
+                        {showDescriptionSuggestions && descriptionSuggestions.length > 0 && (
+                          <SuggestionBox
+                            title="Suggested descriptions"
+                            suggestions={descriptionSuggestions}
+                            onSelect={handleSelectDescription}
+                            onDismiss={() => {
+                              setDescriptionSuggestions([])
+                              setShowDescriptionSuggestions(false)
+                            }}
+                            previewLines={3}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
 
+                  <div className="rounded-xl border border-slate-200 p-4">
+                    <div className="flex items-start gap-3">
+                      <div className="p-2 rounded-lg bg-primary-50 text-primary-600">
+                        <MapPin size={18} />
+                      </div>
+                      <div className="flex-1">
+                        <h4 className="text-sm font-semibold text-slate-800">
+                          Location
+                        </h4>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Pick the area where you&apos;ll meet — Ethiopia only
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 space-y-4">
                       <div>
                         <label className="block text-sm font-medium text-slate-700 mb-1">
                           Location
@@ -3245,6 +3680,197 @@ export default function AdminPanel() {
                     </div>
                   </div>
 
+                  {/* Phone specs — sellers describe what the phone is, buyers what they want */}
+                  <div className="rounded-xl border border-slate-200 p-4">
+                    <div className="flex items-start gap-3">
+                      <div className="p-2 rounded-lg bg-primary-50 text-primary-600">
+                        <Smartphone size={18} />
+                      </div>
+                      <div className="flex-1">
+                        <h4 className="text-sm font-semibold text-slate-800">
+                          {isSelling ? 'Phone specs' : 'What you are looking for'}
+                        </h4>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {isSelling
+                            ? 'Describe the phone you are selling'
+                            : 'Tell sellers what you need — no IMEI or repair history'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-sm font-medium text-slate-700 mb-1">
+                          Storage
+                        </label>
+                        <select
+                          className="form-select w-full"
+                          value={isSelling ? newPost.storage_gb : newPost.want_storage_gb}
+                          onChange={e => setNewPost({
+                            ...newPost,
+                            ...(isSelling
+                              ? { storage_gb: e.target.value }
+                              : { want_storage_gb: e.target.value }),
+                          })}
+                        >
+                          <option value="">Select storage</option>
+                          {STORAGE_OPTIONS.map(size => (
+                            <option key={size} value={size}>{size} GB</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {showsBatteryHealth(newPost.category) && (
+                        <div>
+                          <label className="block text-sm font-medium text-slate-700 mb-1">
+                            {isSelling ? 'Battery health' : 'Minimum battery health'}
+                          </label>
+                          <div className="relative">
+                            <input
+                              type="number"
+                              min="1"
+                              max="100"
+                              className="form-input w-full pr-8"
+                              placeholder="e.g. 85"
+                              value={isSelling ? newPost.battery_health_pct : newPost.want_battery_min_pct}
+                              onChange={e => setNewPost({
+                                ...newPost,
+                                ...(isSelling
+                                  ? { battery_health_pct: e.target.value }
+                                  : { want_battery_min_pct: e.target.value }),
+                              })}
+                            />
+                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-sm text-slate-400">%</span>
+                          </div>
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-sm font-medium text-slate-700 mb-1">
+                          {isSelling
+                            ? (lockKindFor(newPost.category) === 'icloud' ? 'iCloud lock' : 'FRP lock')
+                            : 'Lock status'}
+                        </label>
+                        <select
+                          className="form-select w-full"
+                          value={isSelling ? newPost.lock_status : newPost.want_lock_status}
+                          onChange={e => setNewPost({
+                            ...newPost,
+                            ...(isSelling
+                              ? { lock_status: e.target.value }
+                              : { want_lock_status: e.target.value }),
+                          })}
+                        >
+                          {isSelling ? (
+                            LOCK_STATES
+                              .filter(state =>
+                                showsBatteryHealth(newPost.category)
+                                  ? state.value !== 'frp'
+                                  : state.value !== 'icloud',
+                              )
+                              .map(state => (
+                                <option key={state.value} value={state.value}>{state.label}</option>
+                              ))
+                          ) : (
+                            WANT_LOCK_STATES.map(state => (
+                              <option key={state.value} value={state.value}>{state.label}</option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-slate-700 mb-1">
+                          Condition
+                        </label>
+                        <select
+                          className="form-select w-full"
+                          value={isSelling ? newPost.condition : newPost.want_condition}
+                          onChange={e => setNewPost({
+                            ...newPost,
+                            ...(isSelling
+                              ? { condition: e.target.value }
+                              : { want_condition: e.target.value }),
+                          })}
+                        >
+                          <option value="">Select condition</option>
+                          {(isSelling ? CONDITIONS : ['Any', ...CONDITIONS]).map(condition => (
+                            <option key={condition} value={condition}>{condition}</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {isSelling && (
+                        <div>
+                          <label className="block text-sm font-medium text-slate-700 mb-1">
+                            IMEI (last 4 digits)
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={4}
+                            className="form-input w-full"
+                            placeholder="e.g. 4821"
+                            value={newPost.imei_last4}
+                            onChange={e => setNewPost({
+                              ...newPost,
+                              imei_last4: e.target.value.replace(/\D/g, '').slice(0, 4),
+                            })}
+                          />
+                        </div>
+                      )}
+
+                      {isSelling && (
+                        <div>
+                          <label className="block text-sm font-medium text-slate-700 mb-1">
+                            Repair history
+                          </label>
+                          <input
+                            type="text"
+                            className="form-input w-full"
+                            placeholder="e.g. Screen replaced, no other repairs"
+                            value={newPost.repair_history}
+                            onChange={e => setNewPost({ ...newPost, repair_history: e.target.value })}
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-sm font-medium text-slate-700 mb-1">
+                          Accessories
+                        </label>
+                        <input
+                          type="text"
+                          className="form-input w-full"
+                          placeholder="e.g. Charger, earbuds, case"
+                          value={isSelling ? newPost.accessories : newPost.want_accessories}
+                          onChange={e => setNewPost({
+                            ...newPost,
+                            ...(isSelling
+                              ? { accessories: e.target.value }
+                              : { want_accessories: e.target.value }),
+                          })}
+                        />
+                        <p className="text-xs text-slate-400 mt-1">Comma-separated</p>
+                      </div>
+
+                      <label className="flex items-center gap-2 self-end pb-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 rounded border-slate-300 text-primary-600"
+                          checked={isSelling ? newPost.box_included : newPost.want_box_included}
+                          onChange={e => setNewPost({
+                            ...newPost,
+                            ...(isSelling
+                              ? { box_included: e.target.checked }
+                              : { want_box_included: e.target.checked }),
+                          })}
+                        />
+                        <span className="text-sm text-slate-700">Original box included</span>
+                      </label>
+                    </div>
+                  </div>
+
                   <div className="rounded-xl border border-slate-200 p-4">
                     <div className="flex items-start gap-3">
                       <div className="p-2 rounded-lg bg-primary-50 text-primary-600">
@@ -3252,7 +3878,7 @@ export default function AdminPanel() {
                       </div>
                       <div className="flex-1">
                         <h4 className="text-sm font-semibold text-slate-800">
-                          {isSelling ? 'Price & Condition' : 'Budget & Urgency'}
+                          {isSelling ? 'Price' : 'Budget'}
                         </h4>
                         <p className="text-xs text-slate-500 mt-0.5">
                           {isSelling ? 'Set your asking price' : 'Tell sellers your budget'}
@@ -3284,28 +3910,15 @@ export default function AdminPanel() {
                         </p>
                       </div>
 
-                      <div>
-                        <label className="block text-sm font-medium text-slate-700 mb-1">
-                          {isSelling ? 'Condition (Optional)' : 'Urgency (Optional)'}
-                        </label>
-                        <div className="relative">
-                          <span className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-slate-500">
-                            {isSelling ? <BadgeCheck size={16} /> : <Clock size={16} />}
-                          </span>
-                          {isSelling ? (
-                            <select
-                              className="form-select w-full pl-9"
-                              value={newPost.condition}
-                              onChange={e => setNewPost({ ...newPost, condition: e.target.value })}
-                            >
-                              <option value="">Select condition</option>
-                              {CONDITIONS.map(condition => (
-                                <option key={condition} value={condition}>
-                                  {condition}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
+                      {!isSelling && (
+                        <div>
+                          <label className="block text-sm font-medium text-slate-700 mb-1">
+                            Urgency (Optional)
+                          </label>
+                          <div className="relative">
+                            <span className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-slate-500">
+                              <Clock size={16} />
+                            </span>
                             <select
                               className="form-select w-full pl-9"
                               value={newPost.urgency}
@@ -3318,9 +3931,9 @@ export default function AdminPanel() {
                                 </option>
                               ))}
                             </select>
-                          )}
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
                   </div>
                 </>
@@ -3359,6 +3972,48 @@ export default function AdminPanel() {
                     )}
                     {newPost.model && (
                       <ReviewRow icon={Smartphone} label="Model" value={newPost.model} />
+                    )}
+                    {(isSelling ? newPost.storage_gb : newPost.want_storage_gb) && (
+                      <ReviewRow
+                        icon={Package}
+                        label="Storage"
+                        value={`${isSelling ? newPost.storage_gb : newPost.want_storage_gb} GB`}
+                      />
+                    )}
+                    {showsBatteryHealth(newPost.category) && (isSelling
+                      ? newPost.battery_health_pct
+                      : newPost.want_battery_min_pct) && (
+                      <ReviewRow
+                        icon={BadgeCheck}
+                        label={isSelling ? 'Battery health' : 'Min battery'}
+                        value={`${isSelling ? newPost.battery_health_pct : newPost.want_battery_min_pct}%`}
+                      />
+                    )}
+                    {(isSelling ? newPost.lock_status !== 'unknown' : newPost.want_lock_status !== 'any') && (
+                      <ReviewRow
+                        icon={Shield}
+                        label={lockKindFor(newPost.category) === 'icloud' ? 'iCloud lock' : 'FRP lock'}
+                        value={isSelling ? newPost.lock_status : newPost.want_lock_status}
+                      />
+                    )}
+                    {isSelling && newPost.imei_last4 && (
+                      <ReviewRow icon={Smartphone} label="IMEI (last 4)" value={newPost.imei_last4} />
+                    )}
+                    {isSelling && newPost.repair_history.trim() && (
+                      <ReviewRow icon={BadgeCheck} label="Repair history" value={newPost.repair_history.trim()} />
+                    )}
+                    {(isSelling ? newPost.accessories : newPost.want_accessories).trim() && (
+                      <ReviewRow
+                        icon={Package}
+                        label="Accessories"
+                        value={(isSelling ? newPost.accessories : newPost.want_accessories).trim()}
+                      />
+                    )}
+                    {(isSelling ? newPost.box_included : newPost.want_box_included) && (
+                      <ReviewRow icon={Package} label="Original box" value="Included" />
+                    )}
+                    {!isSelling && newPost.want_condition !== 'Any' && (
+                      <ReviewRow icon={BadgeCheck} label="Wanted condition" value={newPost.want_condition} />
                     )}
                     {newPost.location.trim() && (
                       <ReviewRow icon={MapPin} label="Location" value={newPost.location.trim()} />
@@ -3429,7 +4084,7 @@ export default function AdminPanel() {
                           }
                         >
                           <option value="active">Active</option>
-                          <option value="completed">Completed</option>
+                          <option value="completed">Deal</option>
                           <option value="closed">Closed</option>
                         </select>
                       </div>
@@ -3464,6 +4119,272 @@ export default function AdminPanel() {
                     : 'Continue'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create User Modal */}
+      {showCreateUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={closeCreateUser}
+        >
+          <div
+            className="bg-white rounded-xl shadow-xl w-full max-w-xl max-h-[90vh] overflow-y-auto"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3 px-6 py-5 border-b border-slate-200">
+              <div className="w-10 h-10 rounded-lg bg-primary-50 text-primary-600 flex items-center justify-center shrink-0">
+                <UserPlus size={20} />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h3 className="text-lg font-semibold text-slate-800">Add New User</h3>
+                <p className="text-sm text-slate-500">
+                  Creates a Supabase account and a matching profile.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeCreateUser}
+                className="p-2 -m-1 rounded-lg hover:bg-slate-100 text-slate-500"
+                aria-label="Close create user"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form
+              onSubmit={e => {
+                e.preventDefault()
+                handleCreateUser()
+              }}
+            >
+              <div className="p-6 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Full name <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      placeholder="e.g. Selam Bekele"
+                      value={newUser.display_name}
+                      onChange={e => setNewUser({ ...newUser, display_name: e.target.value })}
+                      autoFocus
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Email <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="email"
+                      className="form-input"
+                      placeholder="user@example.com"
+                      value={newUser.email}
+                      onChange={e => setNewUser({ ...newUser, email: e.target.value })}
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Password <span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showUserPassword ? 'text' : 'password'}
+                      className="form-input pr-20"
+                      placeholder="At least 6 characters"
+                      value={newUser.password}
+                      onChange={e => setNewUser({ ...newUser, password: e.target.value })}
+                      minLength={6}
+                      required
+                    />
+                    <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => setShowUserPassword(prev => !prev)}
+                        className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100"
+                        title={showUserPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showUserPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewUser({ ...newUser, password: generatePassword() })
+                          setShowUserPassword(true)
+                        }}
+                        className="p-1.5 rounded-md text-primary-600 hover:bg-primary-50"
+                        title="Generate a strong password"
+                      >
+                        <Sparkles size={16} />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Share these credentials with the user. They can change the password later.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      User type
+                    </label>
+                    <select
+                      className="form-select"
+                      value={newUser.user_type}
+                      onChange={e =>
+                        setNewUser({
+                          ...newUser,
+                          user_type: e.target.value as 'needs' | 'offers' | 'both',
+                        })
+                      }
+                    >
+                      <option value="both">Both (buy & sell)</option>
+                      <option value="needs">Needs (buyer)</option>
+                      <option value="offers">Offers (seller)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Phone
+                    </label>
+                    <input
+                      type="tel"
+                      className="form-input"
+                      placeholder="+251 9xx xxx xxx"
+                      value={newUser.phone}
+                      onChange={e => setNewUser({ ...newUser, phone: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Location
+                  </label>
+                  <div className="relative">
+                    <MapPin className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                    <input
+                      type="text"
+                      className="form-input pr-10 pl-9"
+                      placeholder="Search area, e.g. Bole, Addis Ababa"
+                      value={newUser.location}
+                      onChange={e => handleUserLocationChange(e.target.value)}
+                      autoComplete="off"
+                    />
+                    {userLocationSearching ? (
+                      <Loader2 className="pointer-events-none absolute right-3 top-1/2 z-10 -translate-y-1/2 w-4 h-4 text-primary-600 animate-spin" />
+                    ) : newUser.location ? (
+                      <button
+                        type="button"
+                        onClick={() => handleUserLocationChange('')}
+                        className="absolute right-2.5 top-1/2 z-10 -translate-y-1/2 rounded p-0.5 text-slate-500 hover:text-slate-700"
+                        aria-label="Clear location"
+                      >
+                        <X size={16} />
+                      </button>
+                    ) : (
+                      <Map
+                        className="pointer-events-none absolute right-3 top-1/2 z-10 -translate-y-1/2 w-4 h-4 text-slate-500"
+                        aria-hidden
+                      />
+                    )}
+
+                    {userLocationSuggestions.length > 0 && (
+                      <div className="absolute z-20 left-0 right-0 mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+                        {userLocationSuggestions.map((place, index) => (
+                          <button
+                            key={`${place.name}-${index}`}
+                            type="button"
+                            onClick={() => handleSelectUserLocation(place)}
+                            className="w-full flex items-start gap-2 px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-50 border-b border-slate-100 last:border-0"
+                          >
+                            <MapPin size={16} className="mt-0.5 shrink-0 text-primary-600" />
+                            <span className="line-clamp-2">{place.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-2 flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={handleUseCurrentUserLocation}
+                      disabled={userLocationLocating}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-primary-600 hover:text-primary-700 disabled:opacity-50"
+                    >
+                      {userLocationLocating ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Crosshair size={14} />
+                      )}
+                      {userLocationLocating ? 'Getting your location…' : 'Use my current location'}
+                    </button>
+                    <span className="text-xs text-slate-400">
+                      Type 3+ letters and pick a suggestion
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">
+                    Bio
+                  </label>
+                  <textarea
+                    className="form-input"
+                    rows={3}
+                    maxLength={300}
+                    placeholder="Short description shown on their profile"
+                    value={newUser.bio}
+                    onChange={e => setNewUser({ ...newUser, bio: e.target.value })}
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 rounded-lg border border-slate-200 px-3 py-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-slate-300 text-primary-600 focus:ring-primary-500"
+                    checked={newUser.verified}
+                    onChange={e => setNewUser({ ...newUser, verified: e.target.checked })}
+                  />
+                  <span className="text-sm text-slate-700">
+                    Mark this account as verified
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex gap-3 px-6 py-4 border-t border-slate-200 bg-slate-50">
+                <button
+                  type="button"
+                  onClick={closeCreateUser}
+                  className="btn btn-secondary flex-1"
+                  disabled={creatingUser}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary flex-1" disabled={creatingUser}>
+                  {creatingUser ? (
+                    <>
+                      <Loader2 size={16} className="animate-spin" />
+                      Creating...
+                    </>
+                  ) : (
+                    <>
+                      <UserPlus size={16} />
+                      Create User
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

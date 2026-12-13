@@ -2,7 +2,12 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { Eye, EyeOff } from 'lucide-react'
 import { createAdminAuthClient, setAdminTokenCookie } from '@/lib/adminAuth'
+
+const ALLOWED_ADMIN_EMAIL = (
+  process.env.NEXT_PUBLIC_ADMIN_EMAIL || 'yohannislife@gmail.com'
+).toLowerCase()
 
 // Shares ADMIN_STORAGE_KEY with the dashboard so the session it creates here is
 // the same one the dashboard refreshes (and builds the admin_token cookie from).
@@ -12,6 +17,7 @@ export default function LoginPage() {
   const router = useRouter()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
@@ -21,8 +27,13 @@ export default function LoginPage() {
     setError('')
 
     try {
+      const normalizedEmail = email.trim().toLowerCase()
+      if (normalizedEmail !== ALLOWED_ADMIN_EMAIL) {
+        throw new Error(`Only ${ALLOWED_ADMIN_EMAIL} can sign in to this dashboard.`)
+      }
+
       const { data, error: signInError } = await supabase.auth.signInWithPassword({
-        email,
+        email: normalizedEmail,
         password
       })
 
@@ -32,7 +43,15 @@ export default function LoginPage() {
         // Cookie is read by /api/supabase to authorize admin data access;
         // the dashboard keeps rewriting it on every token refresh.
         setAdminTokenCookie(data.session?.access_token)
-        router.push('/')
+
+        const check = await fetch('/api/admin/me', { cache: 'no-store' })
+        if (!check.ok) {
+          await supabase.auth.signOut()
+          setAdminTokenCookie(null)
+          throw new Error('This account is not authorized for the admin dashboard.')
+        }
+
+        router.replace('/')
       }
     } catch (err: any) {
       setError(err.message || 'Login failed')
@@ -86,14 +105,25 @@ export default function LoginPage() {
                   Forgot password?
                 </a>
               </div>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 transition-all"
-                placeholder="Enter your password"
-                required
-              />
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full px-4 py-3 pr-12 bg-slate-50 border border-slate-200 rounded-xl text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 transition-all"
+                  placeholder="Enter your password"
+                  autoComplete="current-password"
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((visible) => !visible)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute inset-y-0 right-0 flex items-center px-4 text-slate-400 hover:text-slate-600 transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                </button>
+              </div>
             </div>
 
             <button
